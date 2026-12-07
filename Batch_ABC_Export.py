@@ -3,8 +3,8 @@
 -------------------------------------------------------------
  插件名称: 批量ABC导出器
  作者: toyvfish
- 当前版本: v2.5
- 最后更新时间: 2026-10-29
+ 当前版本: v2.6
+ 最后更新时间: 2026-12-07
  适用软件: Autodesk Maya (PySide2 / PySide6)
  功能简介: 批量 Alembic (ABC) 导出工具，支持单独/合并导出、
            智能命名模板、自动版本号、同名防覆盖与设置记忆
@@ -57,7 +57,7 @@ def _get_header_candidate_paths():
     return paths
 
 
-def _read_header_version(default="v2.5"):
+def _read_header_version(default="v2.6"):
     """从文件头信息中读取“当前版本”字段，读取失败时回退 default
 
     优先解析模块 docstring(__doc__): 无论 import、脚本编辑器粘贴执行
@@ -325,6 +325,17 @@ class HelpDialog(QtWidgets.QDialog):
         changelog_content = """
 <h2>更新日志</h2>
 
+<h3>v2.6</h3>
+
+<p style="margin-top: 12px">• <b>[新增] AbcExport 插件启用检查</b></p>
+<p style="margin-left: 14px">打开插件时自动检测 Maya 内置的 AbcExport 插件，未启用时弹窗询问，确认后自动启用并打开面板，拒绝则不打开。</p>
+
+<p style="margin-top: 12px">• <b>[修复] 再次选择「时间滑块」不刷新起止帧</b></p>
+<p style="margin-left: 14px">时间滑块范围改变后，重新选中「时间滑块」即可刷新起止帧，无需再切换到其他模式。</p>
+
+<p style="margin-top: 12px">• <b>[优化] 导出失败提示更醒目</b></p>
+<p style="margin-left: 14px">部分物体导出失败时，结果弹窗改为警告样式，标题标明「导出完成（有失败）」并列出失败数量。</p>
+
 <h3>v2.5</h3>
 
 <p style="margin-top: 12px">• <b>[新增] 帧范围快捷收缩 / 扩张按钮</b></p>
@@ -487,7 +498,11 @@ class ABCExporterUI(QtWidgets.QWidget):
         self.frame_plus_btn.setEnabled(True)
 
         # 连接信号
+        # currentIndexChanged 仅在切换到不同选项时触发；补连 activated
+        # (用户每次选中都触发，含重复选当前项)，保证场景时间滑块范围
+        # 改变后再次选中“时间滑块”也能重新读取播放范围刷新起止帧
         self.range_mode.currentIndexChanged.connect(self.update_frame_range)
+        self.range_mode.activated.connect(self.update_frame_range)
         self.frame_minus_btn.clicked.connect(lambda: self.shift_frame_range(-1))
         self.frame_plus_btn.clicked.connect(lambda: self.shift_frame_range(1))
                 
@@ -1632,23 +1647,75 @@ class ABCExporterUI(QtWidgets.QWidget):
         self.exporting = False
 
         # 显示汇总结果
+        failed_count = processed_count - success_count
         if self.export_cancelled and processed_count < total_count:
             msg = f"导出已取消！已完成 {success_count}/{total_count} 个物体"
         else:
             msg = f"导出完成！成功 {success_count}/{total_count} 个物体"
-            
-        if success_count < processed_count:
-            msg += " (详见脚本编辑器错误日志)"
+
+        if failed_count > 0:
+            # 有失败时换警告弹窗与醒目文案，避免与全部成功的提示过于相似被忽略
+            msg += f"，失败 {failed_count} 个！"
+            box_title = "导出完成（有失败）"
+            box_text = (f"{msg}\n"
+                        f"失败原因请查看脚本编辑器错误日志。")
+            box_func = QtWidgets.QMessageBox.warning
+        else:
+            box_title = "导出结果"
+            box_text = msg
+            box_func = QtWidgets.QMessageBox.information
 
         # 百分比表示已处理工作量；失败数量由汇总文本单独说明
         self.set_progress(processed_count, total_count, msg)
         self._export_busy = False
 
-        QtWidgets.QMessageBox.information(self, "导出结果", msg)
+        box_func(self, box_title, box_text)
+
+
+def ensure_abc_export_plugin():
+    """确保 Maya 内置 AbcExport 插件已加载，未加载时询问并自动启用
+
+    面板的导出功能依赖 AbcExport 命令，未启用时面板不直接打开：
+    - 已加载(或本次加载成功)返回 True，放行打开面板；
+    - 用户拒绝启用、或加载失败返回 False，不打开面板
+    """
+    try:
+        if cmds.pluginInfo("AbcExport", query=True, loaded=True):
+            return True
+    except Exception:
+        pass   # 查询异常(如命令不可用)按未加载处理，走询问流程
+
+    try:
+        parent = get_maya_main_window()
+    except Exception:
+        parent = None
+    reply = QtWidgets.QMessageBox.question(
+        parent,
+        "AbcExport 插件未启用",
+        "批量ABC导出器依赖 Maya 内置的 AbcExport 插件，当前未启用。\n"
+        "是否立即启用？",
+        QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+        QtWidgets.QMessageBox.Yes)
+    if reply != QtWidgets.QMessageBox.Yes:
+        return False
+
+    try:
+        cmds.loadPlugin("AbcExport")
+        return True
+    except Exception as e:
+        QtWidgets.QMessageBox.warning(
+            parent, "启用失败",
+            "AbcExport 插件启用失败：\n{0}\n\n"
+            "可在 Windows → 设置/插件管理器(Plug-in Manager) 中手动启用后重试。"
+            .format(e))
+        return False
 
 
 def show():
     global ui
+    # 面板依赖 AbcExport 插件，未启用时先询问是否自动启用，拒绝则不打开面板
+    if not ensure_abc_export_plugin():
+        return None
     try:
         ui.close()
     except:
@@ -1681,6 +1748,10 @@ def create_dockable():
     widget = wrapInstance(int(ptr), QtWidgets.QWidget)
     widget.setLayout(QtWidgets.QVBoxLayout())
     exporter_ui = show()
+    if exporter_ui is None:
+        # AbcExport 未启用且用户拒绝/启用失败，show 已提示，清理空面板
+        cmds.deleteUI(control)
+        return None
     widget.layout().addWidget(exporter_ui)
 
 # 使用浮动版本
